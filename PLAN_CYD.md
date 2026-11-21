@@ -25,7 +25,7 @@
    - 解析 32 字节帧头：version、seq、sampling_rate、n_samples、n_channels、time_stamp_us、full_scale、payload_bytes。
    - 读取 payload（24 bit 小端，有符号），转成 float（除以 2^23）。
    - 检查：
-     - 采样率是否为 44100；
+     - 采样率是否为 48000；
      - seq 是否连续（统计丢帧）；
      - 样本是否全为 0（若全为 0，说明 codec 没有输出，需检查 MCLK/BCLK/LRCK 和寄存器）；
      - 输出 RMS 和 dBFS，保存一段原始数据到 `.npy` 或 `.wav` 便于事后检查。
@@ -36,14 +36,14 @@
 
 ## 第二步：屏幕显示实时频谱与 SPL / dBA
 
-- 采样率：44.1 kHz。
+- 采样率：48 kHz。
 - 频带：20 Hz – 20 kHz。
 - FFT 参数（参考用户给的截图）：
   - Spectrum Size：4096
   - 窗函数：Hanning
   - Overlap：50%
   - Amplitude Scaling：RMS
-  - 频率分辨率约 10.8 Hz（44100 / 4096）
+  - 频率分辨率约 11.7 Hz（48000 / 4096）
 - 屏幕显示：
   - 实时频谱曲线（20 Hz – 20 kHz，对数频率轴）；
   - 当前 SPL（dB，未加权）；
@@ -62,7 +62,7 @@
 
 ## 待办 / 已知风险
 
-- ES8311 的 44.1 kHz 时钟分频值来自 ESPHome 驱动的推算，需要在硬件上验证。
+- ES8311 的 48 kHz 时钟分频值来自 ESPHome 驱动的推算，需要在硬件上验证。
 - 麦克风增益寄存器（0x14 / 0x16 / 0x17）的值未按测量需求调整。
 - MCLK 在 GPIO4 上是否可输出，需要实测确认。
 - 第一步完成后再提交 `CYD` 分支的改动，提交前需要用户确认。

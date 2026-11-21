@@ -20,13 +20,13 @@ float gDb[kBinCount];
 float gDbA[kBinCount];
 float gAWeight[kBinCount];
 float gAWeightDb[kBinCount];
-float gBinHz = 44100.0f / kFftSize;
+float gBinHz = 48000.0f / kFftSize;
 bool gFresh = false;
 float gSplDb = 0.0f;
 float gDbaDb = 0.0f;
 float gPeakDb = -200.0f;
 
-ArduinoFFT<float> gFft(gReal, gImag, kFftSize, 44100.0f);
+ArduinoFFT<float> gFft(gReal, gImag, kFftSize, 48000.0f);
 
 void computeAWeights(float bin_hz) {
   // IEC 61672 A-weighting, normalised to 0 dB at 1 kHz.

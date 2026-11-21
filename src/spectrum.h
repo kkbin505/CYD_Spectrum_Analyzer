@@ -6,7 +6,7 @@
 //
 // FFT settings follow the measurement setup used as reference:
 //   4096 points, Hann window, 50 % overlap, RMS amplitude scaling.
-// With fs = 44.1 kHz that gives 10.77 Hz per bin.
+// With fs = 48 kHz that gives 11.72 Hz per bin.
 //
 // SPL is relative until the microphone is calibrated: a 94 dB SPL calibrator
 // at 1 kHz gives the offset to subtract from dBFS. The default assumes a MEMS

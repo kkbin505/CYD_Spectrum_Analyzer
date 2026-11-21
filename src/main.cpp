@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <driver/i2s.h>
+#include <esp_rom_crc.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
@@ -23,8 +24,9 @@
 // The ES8311 is an I2S slave: the ESP32 supplies MCLK, BCLK and LRCK, and the
 // codec must be configured over I2C before any audio appears on SDOUT.
 //
-// The firmware reads 24-bit PCM from the codec, packs it as signed
-// little-endian 24-bit samples, and streams binary frames to the PC over USB.
+// The firmware reads 24-bit PCM from the codec in 10 ms blocks, packs it as
+// signed little-endian 24-bit samples, and streams "ESDQ" frames (sequence
+// number, 64-bit sample counter, status bits, CRC32) to the PC over USB CDC.
 
 constexpr i2s_port_t I2S_PORT = I2S_NUM_0;
 constexpr int I2S_MCLK_PIN = 4;
@@ -37,9 +39,10 @@ constexpr int CODEC_SCL_PIN = 15;
 constexpr uint8_t ES8311_ADDR = 0x18;
 constexpr bool MIC_USE_LEFT_CHANNEL = true; // ES8311 is mono; data on left slot
 
-constexpr uint32_t SAMPLE_RATE_HZ = 44100;
-constexpr uint32_t MCLK_MULTIPLE = 256;     // MCLK = 256 * fs, standard for ES8311
-constexpr uint16_t SAMPLES_PER_FRAME = 2048;
+constexpr uint32_t SAMPLE_RATE_HZ = 48000;
+constexpr uint32_t MCLK_MULTIPLE = 256;     // MCLK = 256 * fs = 12.288 MHz
+constexpr uint16_t CAPTURE_SAMPLES = 480;   // one USB frame = 10 ms
+constexpr uint16_t ANALYSIS_SAMPLES = 2048; // spectrum::pushSamples block (kFftSize / 2)
 constexpr uint16_t CHANNELS = 1;
 
 // ES8311 analog mic gain settings. The values come from the ESPHome ES8311
@@ -51,43 +54,60 @@ constexpr uint8_t ES8311_MIC_GAIN_VAL = 0x00;
 constexpr uint8_t ES8311_REG_ADC_VOL = 0x17;
 constexpr uint8_t ES8311_ADC_VOL_VAL = 0xC8;
 
-// Binary streaming frame format:
-//   [ 0] u32 magic         0xAA55AD98
-//   [ 4] u16 version       3
-//   [ 6] u32 seq           frame sequence number
-//   [10] u32 sampling_rate 44100
-//   [14] u32 n_samples     per channel
-//   [18] u16 n_channels    1
-//   [20] u32 time_stamp_us esp_timer timestamp
-//   [24] f32 full_scale    2^23 for signed 24-bit PCM
-//   [28] u32 payload_bytes packed payload size in bytes
-//   [32] 24-bit payload    packed little-endian PCM samples
-constexpr uint32_t FRAME_MAGIC = 0xAA55AD98;
-constexpr uint16_t FRAME_VERSION = 3;
-constexpr uint16_t FRAME_HEADER_SIZE = 32;
+// USB frame format ("ESDQ", all fields little-endian):
+//   [ 0] 4   magic         "ESDQ"
+//   [ 4] u32 seq           +1 per captured 10 ms block since boot (also while
+//                          not streaming), so any gap means a dropped frame
+//   [ 8] u64 first_sample  index of the first sample since boot (seq * 480)
+//   [16] u32 status        STATUS_* bits below
+//   [20] u16 n_samples     480
+//   [22] u16 format        0 = packed int24 (1 = int32, reserved)
+//   [24] payload           n_samples * 3 bytes, signed 24-bit LE
+//   [24+N] u32 crc32       zlib/IEEE CRC32 over bytes [0, 24+N)
+constexpr uint8_t FRAME_MAGIC[4] = {'E', 'S', 'D', 'Q'};
+constexpr uint16_t FRAME_HEADER_SIZE = 24;
+constexpr uint16_t FRAME_CRC_SIZE = 4;
+constexpr uint16_t FORMAT_INT24 = 0;
 constexpr float MIC_FULL_SCALE = 8388608.0f; // 2^23
+
+constexpr uint32_t STATUS_ADC_CLIP = 1u << 0;     // a sample in this frame is near full scale
+constexpr uint32_t STATUS_I2S_OVF = 1u << 1;      // I2S DMA RX overflow since the previous frame
+constexpr uint32_t STATUS_TX_DROP = 1u << 2;      // device dropped frame(s) since the last one queued
+constexpr uint32_t STATUS_STREAM_START = 1u << 3; // first frame after 'S'
+constexpr int32_t CLIP_LEVEL = 0x7FFF00;          // |sample| at or above this counts as clipped
 
 // USB streaming is off until the host sends 'S' (see pollUsbCommands). While it
 // is off the capture loop does no extra work and the on-screen meter is unchanged.
 static volatile bool usb_stream_active = false;
+static volatile bool pending_start = false;   // set by 'S', reported once
+static volatile bool pending_tx_drop = false; // set on any drop, reported once
+static bool pending_i2s_ovf = false;          // capture task only
 static uint32_t frame_seq = 0;
-static int32_t sample_buffer[SAMPLES_PER_FRAME];
+static uint64_t sample_counter = 0;
+static int32_t sample_buffer[CAPTURE_SAMPLES];
 
 // Frames are built in fixed slots and sent by a separate USB TX task, so a slow
 // host never blocks I2S capture. If no slot is free the block is dropped; the
-// sequence-number gap tells the host.
-constexpr size_t TX_FRAME_BYTES = FRAME_HEADER_SIZE + SAMPLES_PER_FRAME * 3;
-constexpr uint8_t TX_SLOTS = 4;
+// sequence-number gap and STATUS_TX_DROP tell the host.
+constexpr size_t TX_FRAME_BYTES =
+    FRAME_HEADER_SIZE + CAPTURE_SAMPLES * 3 + FRAME_CRC_SIZE; // 1468
+constexpr uint8_t TX_SLOTS = 16; // 160 ms of buffering
 static uint8_t tx_slots[TX_SLOTS][TX_FRAME_BYTES];
 static QueueHandle_t tx_free_queue = nullptr; // slot indices available to fill
 static QueueHandle_t tx_full_queue = nullptr; // slot indices ready to send
+static QueueHandle_t i2s_evt_queue = nullptr; // I2S driver events (overflow detection)
 static volatile uint32_t stat_frames_dropped = 0;
+static uint32_t stat_clip_frames = 0;
+static uint32_t stat_i2s_ovf = 0;
 
 // Capture runs on the Arduino core-1 task so I2S is never starved; the FFT and
 // display run on core 0. A one-deep queue means the analyser always works on
-// the newest block and simply skips blocks it cannot keep up with.
+// the newest block and simply skips blocks it cannot keep up with. The 10 ms
+// capture blocks are collected into ANALYSIS_SAMPLES blocks before queueing.
 static QueueHandle_t audio_queue = nullptr;
-static int32_t analysis_block[SAMPLES_PER_FRAME];  // owned by analysisTask
+static int32_t analysis_accum[ANALYSIS_SAMPLES]; // owned by loop()
+static uint16_t analysis_fill = 0;
+static int32_t analysis_block[ANALYSIS_SAMPLES]; // owned by analysisTask
 
 // Timing instrumentation, printed once every 5 s.
 static volatile uint32_t stat_analysis_us = 0;
@@ -99,7 +119,7 @@ static void analysisTask(void *) {
       continue;
     }
     const int64_t t0 = esp_timer_get_time();
-    spectrum::pushSamples(analysis_block, SAMPLES_PER_FRAME);
+    spectrum::pushSamples(analysis_block, ANALYSIS_SAMPLES);
     if (spectrum::hasNewSpectrum()) {
       display::update(spectrum::dbaBins(), spectrum::kBinCount,
                       spectrum::binHz(), spectrum::dba(), spectrum::spl(),
@@ -117,40 +137,42 @@ static void packInt24LE(uint8_t *dst, int32_t sample) {
   dst[2] = static_cast<uint8_t>((sample >> 16) & 0xFF);
 }
 
-// Fills dst (TX_FRAME_BYTES long) with one header plus the packed 24-bit payload.
-static void buildFrame(uint8_t *dst, uint32_t seq, const int32_t *samples,
-                       uint16_t n_samples) {
-  uint8_t *header = dst;
-  uint8_t *out = dst + FRAME_HEADER_SIZE;
-  uint32_t ts = static_cast<uint32_t>(esp_timer_get_time());
+static void putU16(uint8_t *p, uint16_t v) { memcpy(p, &v, sizeof(v)); }
+static void putU32(uint8_t *p, uint32_t v) { memcpy(p, &v, sizeof(v)); }
+static void putU64(uint8_t *p, uint64_t v) { memcpy(p, &v, sizeof(v)); }
 
-  header[0] = FRAME_MAGIC & 0xFF;
-  header[1] = (FRAME_MAGIC >> 8) & 0xFF;
-  header[2] = (FRAME_MAGIC >> 16) & 0xFF;
-  header[3] = (FRAME_MAGIC >> 24) & 0xFF;
-  header[4] = FRAME_VERSION & 0xFF;
-  header[5] = (FRAME_VERSION >> 8) & 0xFF;
-
-  memcpy(&header[6], &seq, sizeof(seq));
-
-  uint32_t fs = SAMPLE_RATE_HZ;
-  memcpy(&header[10], &fs, sizeof(fs));
-
-  uint32_t ns = n_samples;
-  memcpy(&header[14], &ns, sizeof(ns));
-
-  uint16_t nch = CHANNELS;
-  memcpy(&header[18], &nch, sizeof(nch));
-
-  memcpy(&header[20], &ts, sizeof(ts));
-  memcpy(&header[24], &MIC_FULL_SCALE, sizeof(MIC_FULL_SCALE));
-  uint32_t payload_bytes = n_samples * CHANNELS * 3;
-  memcpy(&header[28], &payload_bytes, sizeof(payload_bytes));
-
-  for (uint16_t i = 0; i < n_samples; i++) {
+// Converts raw I2S words to 24-bit values in place and returns STATUS_ADC_CLIP
+// if any sample is near full scale.
+static uint32_t convertAndCheckClip(int32_t *samples, uint16_t n) {
+  uint32_t status = 0;
+  for (uint16_t i = 0; i < n; i++) {
     // The codec sends 24-bit samples left-justified in a 32-bit I2S slot.
-    packInt24LE(&out[i * 3], samples[i] >> 8);
+    const int32_t v = samples[i] >> 8;
+    samples[i] = v;
+    if (v >= CLIP_LEVEL || v <= -CLIP_LEVEL) {
+      status = STATUS_ADC_CLIP;
+    }
   }
+  return status;
+}
+
+// Fills dst (TX_FRAME_BYTES long) with header, packed 24-bit payload and CRC32.
+static void buildFrame(uint8_t *dst, uint32_t seq, uint64_t first_sample,
+                       uint32_t status, const int32_t *samples24, uint16_t n_samples) {
+  memcpy(&dst[0], FRAME_MAGIC, sizeof(FRAME_MAGIC));
+  putU32(&dst[4], seq);
+  putU64(&dst[8], first_sample);
+  putU32(&dst[16], status);
+  putU16(&dst[20], n_samples);
+  putU16(&dst[22], FORMAT_INT24);
+
+  uint8_t *out = dst + FRAME_HEADER_SIZE;
+  for (uint16_t i = 0; i < n_samples; i++) {
+    packInt24LE(&out[i * 3], samples24[i]);
+  }
+  const size_t crc_off = FRAME_HEADER_SIZE + n_samples * 3;
+  // The ROM CRC32 with init 0 matches zlib.crc32 (IEEE 802.3).
+  putU32(&dst[crc_off], esp_rom_crc32_le(0, dst, crc_off));
 }
 
 // Writes n bytes to the USB CDC port. Gives up after 200 ms so a host that has
@@ -185,13 +207,16 @@ static void pollUsbCommands() {
   while (Serial.available() > 0) {
     const int c = Serial.read();
     if (c == 'S') {
+      if (!usb_stream_active) {
+        pending_start = true;
+      }
       usb_stream_active = true;
     } else if (c == 'P') {
       usb_stream_active = false;
     } else if (c == 'I' && !usb_stream_active) {
-      Serial.printf("# info fs=%u frame=%u channels=%u fullscale=%.0f version=%u\n",
-                    SAMPLE_RATE_HZ, SAMPLES_PER_FRAME, CHANNELS, MIC_FULL_SCALE,
-                    FRAME_VERSION);
+      Serial.printf("# info fs=%u frame=%u channels=%u format=%u fullscale=%.0f magic=ESDQ\n",
+                    SAMPLE_RATE_HZ, CAPTURE_SAMPLES, CHANNELS, FORMAT_INT24,
+                    MIC_FULL_SCALE);
     }
   }
 }
@@ -212,7 +237,9 @@ static void usbTxTask(void *) {
       continue;
     }
     if (!writeAll(tx_slots[slot], TX_FRAME_BYTES)) {
+      // Possibly a partial frame on the wire; the host resyncs on the magic.
       stat_frames_dropped++;
+      pending_tx_drop = true;
     }
     xQueueSend(tx_free_queue, &slot, 0);
   }
@@ -226,8 +253,9 @@ static bool es8311Write(uint8_t reg, uint8_t val) {
 }
 
 // Register sequence follows the ESPHome ES8311 driver for MCLK = 256 * fs.
-// Clock divider values for 44.1 kHz with MCLK = 11.2896 MHz are my reading of
-// that driver; they are not confirmed against the datasheet. Verify on hardware.
+// The dividers depend only on the MCLK / fs ratio (256), so the same values
+// serve 48 kHz with MCLK = 12.288 MHz. They come from that driver and are not
+// confirmed against the datasheet. Verify on hardware.
 static bool setupES8311() {
   bool ok = true;
 
@@ -290,7 +318,8 @@ static bool setupI2SMic() {
   pins.data_out_num = I2S_PIN_NO_CHANGE;
   pins.data_in_num = I2S_DATA_PIN;
 
-  esp_err_t err = i2s_driver_install(I2S_PORT, &config, 0, nullptr);
+  // The event queue reports I2S_EVENT_RX_Q_OVF when the DMA ring overflows.
+  esp_err_t err = i2s_driver_install(I2S_PORT, &config, 16, &i2s_evt_queue);
   if (err != ESP_OK) {
     Serial.printf("# error: i2s_driver_install failed: %d\n", err);
     return false;
@@ -327,24 +356,84 @@ static bool readMicFrame(int32_t *dst, size_t n_samples) {
   return true;
 }
 
+// Drains the I2S event queue without blocking; true if an RX overflow was seen.
+static bool pollI2SOverflow() {
+  bool ovf = false;
+  i2s_event_t evt;
+  while (i2s_evt_queue != nullptr && xQueueReceive(i2s_evt_queue, &evt, 0) == pdTRUE) {
+    if (evt.type == I2S_EVENT_RX_Q_OVF) {
+      ovf = true;
+    }
+  }
+  return ovf;
+}
+
+// Appends one capture block to the analysis buffer and hands every full
+// ANALYSIS_SAMPLES block to the analyser.
+static void feedAnalysis(const int32_t *samples24, uint16_t n) {
+  while (n > 0) {
+    uint16_t take = ANALYSIS_SAMPLES - analysis_fill;
+    if (take > n) {
+      take = n;
+    }
+    memcpy(&analysis_accum[analysis_fill], samples24, take * sizeof(int32_t));
+    analysis_fill += take;
+    samples24 += take;
+    n -= take;
+    if (analysis_fill == ANALYSIS_SAMPLES) {
+      // Overwrite: the analyser always gets the most recent block, and capture
+      // never waits for it.
+      xQueueOverwrite(audio_queue, analysis_accum);
+      analysis_fill = 0;
+    }
+  }
+}
+
 static bool captureFrame() {
-  if (!readMicFrame(sample_buffer, SAMPLES_PER_FRAME)) {
+  if (!readMicFrame(sample_buffer, CAPTURE_SAMPLES)) {
     delay(10);
     return false;
   }
 
+  // seq and the sample counter advance for every captured block, streaming
+  // or not, so a dropped block shows up as a gap on the host.
+  const uint32_t seq = frame_seq++;
+  const uint64_t first_sample = sample_counter;
+  sample_counter += CAPTURE_SAMPLES;
+
+  if (pollI2SOverflow()) {
+    stat_i2s_ovf++;
+    pending_i2s_ovf = true;
+  }
+  const uint32_t clip = convertAndCheckClip(sample_buffer, CAPTURE_SAMPLES);
+  if (clip) {
+    stat_clip_frames++;
+  }
+
   if (usb_stream_active) {
-    // The sequence number advances for every captured block, so a dropped
-    // block shows up as a gap on the host.
-    const uint32_t seq = frame_seq++;
     uint8_t slot;
     if (xQueueReceive(tx_free_queue, &slot, 0) == pdTRUE) {
-      buildFrame(tx_slots[slot], seq, sample_buffer, SAMPLES_PER_FRAME);
+      uint32_t status = clip;
+      if (pending_i2s_ovf) status |= STATUS_I2S_OVF;
+      if (pending_tx_drop) status |= STATUS_TX_DROP;
+      if (pending_start) status |= STATUS_STREAM_START;
+      pending_i2s_ovf = false;
+      pending_tx_drop = false;
+      pending_start = false;
+      buildFrame(tx_slots[slot], seq, first_sample, status, sample_buffer,
+                 CAPTURE_SAMPLES);
       xQueueSend(tx_full_queue, &slot, 0);
     } else {
       stat_frames_dropped++;
+      pending_tx_drop = true;
     }
+  } else {
+    // Nothing to report to a host that is not listening.
+    pending_i2s_ovf = false;
+    pending_tx_drop = false;
   }
+
+  feedAnalysis(sample_buffer, CAPTURE_SAMPLES);
   return true;
 }
 
@@ -354,12 +443,12 @@ void setup() {
 
   Serial.begin(2000000);
   delay(1000);
-  Serial.println("\n# ESP32-S3 CYD (ES3C28P) ES8311 24-bit / 44.1kHz stream");
+  Serial.println("\n# ESP32-S3 CYD (ES3C28P) ES8311 24-bit / 48kHz stream");
   Serial.printf("# MCLK=%d BCLK=%d WS=%d SD=%d channel=%s\n", I2S_MCLK_PIN,
                 I2S_BCLK_PIN, I2S_WS_PIN, I2S_DATA_PIN,
                 MIC_USE_LEFT_CHANNEL ? "LEFT" : "RIGHT");
   Serial.printf("# sample_rate=%u frame_samples=%u full_scale=%.0f\n",
-                SAMPLE_RATE_HZ, SAMPLES_PER_FRAME, MIC_FULL_SCALE);
+                SAMPLE_RATE_HZ, CAPTURE_SAMPLES, MIC_FULL_SCALE);
 
   Wire.begin(CODEC_SDA_PIN, CODEC_SCL_PIN, 400000);
   if (!setupI2SMic()) {
@@ -411,11 +500,7 @@ void loop() {
   }
   const int64_t t1 = esp_timer_get_time();
 
-  // Overwrite: the analyser always gets the most recent block, and capture
-  // never waits for it.
-  xQueueOverwrite(audio_queue, sample_buffer);
-
-  // Throughput check: 46.4 ms per 2048-sample block means 21.5 frames/s.
+  // Throughput check: 10 ms per 480-sample block means 100 frames/s.
   static uint32_t frames = 0;
   static uint32_t last_report = 0;
   static uint64_t cap_us = 0;
@@ -426,10 +511,13 @@ void loop() {
     const float fps = frames * 1000.0f / (now - last_report);
     // Text logs would corrupt the binary stream, so stay quiet while it runs.
     if (!usb_stream_active) {
-      Serial.printf("# fps=%.1f capture=%.1fms analysis=%.1fms dba=%.1f spl=%.1f dropped=%lu\n",
+      Serial.printf("# fps=%.1f capture=%.2fms analysis=%.1fms dba=%.1f spl=%.1f "
+                    "dropped=%lu clip=%lu i2s_ovf=%lu\n",
                     fps, cap_us / 1000.0f / frames,
                     stat_analysis_us / 1000.0f, spectrum::dba(),
-                    spectrum::spl(), static_cast<unsigned long>(stat_frames_dropped));
+                    spectrum::spl(), static_cast<unsigned long>(stat_frames_dropped),
+                    static_cast<unsigned long>(stat_clip_frames),
+                    static_cast<unsigned long>(stat_i2s_ovf));
     }
     frames = 0;
     cap_us = 0;
